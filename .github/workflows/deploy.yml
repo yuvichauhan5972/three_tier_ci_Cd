@@ -1,5 +1,5 @@
 
-name: Three Tier Application CI CD Deployment
+name: Three Tier Application CI CD
 
 on:
   push:
@@ -11,62 +11,46 @@ permissions:
   contents: read
 
 jobs:
-  deploy:
-    name: Build and Deploy Three Tier Application
+  build-and-deploy:
+    name: Build and Deploy Application
     runs-on: ubuntu-latest
 
     steps:
 
-      # 1. Download project
+      # 1. Checkout GitHub Repository
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      # 2. Install Node.js
+      # 2. Setup Node.js (No Cache Error)
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
 
-      # 3. Install Java 21
+      # 3. Setup Java 21
       - name: Setup Java 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
           cache: maven
+          cache-dependency-path: backend/pom.xml
 
       # 4. Verify Project Structure
       - name: Verify Project Structure
         run: |
           set -e
 
-          echo "Checking project structure..."
+          echo "Checking project files..."
 
-          test -f frontend/package.json || {
-            echo "ERROR: frontend/package.json not found"
-            exit 1
-          }
+          test -f frontend/package.json
+          test -f backend/pom.xml
+          test -d frontend/src
+          test -d backend/src
 
-          test -f backend/pom.xml || {
-            echo "ERROR: backend/pom.xml not found"
-            exit 1
-          }
+          echo "Project structure verified!"
 
-          test -d frontend/src || {
-            echo "ERROR: frontend/src not found"
-            exit 1
-          }
-
-          test -d backend/src || {
-            echo "ERROR: backend/src not found"
-            exit 1
-          }
-
-          echo "Project structure verified successfully!"
-
-      # 5. Install React Dependencies
+      # 5. Install Frontend Dependencies
       - name: Install Frontend Dependencies
         working-directory: frontend
         run: |
@@ -76,25 +60,33 @@ jobs:
             npm install
           fi
 
-      # 6. Build React Application
+      # 6. Build React Frontend
       - name: Build React Application
         working-directory: frontend
         run: npm run build
 
       # 7. Build Java Backend
-      - name: Build Java Backend
+      - name: Build Java Spring Boot Backend
         run: |
           mvn -B -f backend/pom.xml clean package
 
-      # 8. Verify Build Files
+      # 8. Verify Build
       - name: Verify Build Files
         run: |
           set -e
 
           test -d frontend/dist
-          test -n "$(find backend/target -maxdepth 1 -type f -name '*.jar' ! -name '*.jar.original')"
 
-          echo "Frontend and backend builds completed!"
+          JAR_FILE=$(find backend/target \
+            -maxdepth 1 \
+            -type f \
+            -name '*.jar' \
+            ! -name '*.jar.original' \
+            | head -n 1)
+
+          test -n "$JAR_FILE"
+
+          echo "React and Java builds successful!"
 
       # 9. Create Backend Dockerfile
       - name: Create Backend Dockerfile
@@ -111,22 +103,7 @@ jobs:
           ENTRYPOINT ["java", "-jar", "app.jar"]
           EOF
 
-      # 10. Create Frontend Dockerfile
-      - name: Create Frontend Dockerfile
-        run: |
-          cat > frontend/Dockerfile <<'EOF'
-          FROM nginx:alpine
-
-          COPY dist/ /usr/share/nginx/html/
-
-          COPY nginx.conf /etc/nginx/conf.d/default.conf
-
-          EXPOSE 80
-
-          CMD ["nginx", "-g", "daemon off;"]
-          EOF
-
-      # 11. Create Nginx Configuration
+      # 10. Create Frontend Nginx Configuration
       - name: Create Nginx Configuration
         run: |
           cat > frontend/nginx.conf <<'EOF'
@@ -139,9 +116,9 @@ jobs:
 
               location /api/ {
                   proxy_pass http://backend:8080;
-                  proxy_http_version 1.1;
                   proxy_set_header Host $host;
                   proxy_set_header X-Real-IP $remote_addr;
+                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
               }
 
               location / {
@@ -150,8 +127,22 @@ jobs:
           }
           EOF
 
-      # 12. Create Docker Compose Configuration
-      - name: Create Docker Compose File
+      # 11. Create Frontend Dockerfile
+      - name: Create Frontend Dockerfile
+        run: |
+          cat > frontend/Dockerfile <<'EOF'
+          FROM nginx:alpine
+
+          COPY dist/ /usr/share/nginx/html/
+          COPY nginx.conf /etc/nginx/conf.d/default.conf
+
+          EXPOSE 80
+
+          CMD ["nginx", "-g", "daemon off;"]
+          EOF
+
+      # 12. Create Docker Compose File
+      - name: Create Docker Compose Configuration
         run: |
           cat > docker-compose.yml <<'EOF'
           services:
@@ -168,17 +159,19 @@ jobs:
               volumes:
                 - mysql_data:/var/lib/mysql
               healthcheck:
-                test: ["CMD-SHELL", "mysqladmin ping -h localhost -u root -p$${MYSQL_ROOT_PASSWORD} || exit 1"]
+                test:
+                  - CMD-SHELL
+                  - mysqladmin ping -h localhost -u root -p"$${MYSQL_ROOT_PASSWORD}" --silent
                 interval: 10s
                 timeout: 5s
-                retries: 10
+                retries: 15
 
             backend:
               build: ./backend
               container_name: student-backend
               restart: unless-stopped
               environment:
-                SPRING_DATASOURCE_URL: "jdbc:mysql://mysql:3306/student_db?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC"
+                SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/student_db?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
                 SPRING_DATASOURCE_USERNAME: studentuser
                 SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD}
                 SPRING_JPA_HIBERNATE_DDL_AUTO: update
@@ -199,13 +192,21 @@ jobs:
             mysql_data:
           EOF
 
-      # 13. Prepare EC2 SSH
+      # 13. Validate Docker Compose
+      - name: Validate Docker Compose File
+        run: |
+          docker compose config --quiet
+
+      # 14. Configure EC2 SSH
       - name: Configure EC2 SSH
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
         run: |
           set -e
+
+          test -n "$EC2_HOST"
+          test -n "$EC2_SSH_KEY"
 
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
@@ -215,8 +216,8 @@ jobs:
 
           ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts
 
-      # 14. Prepare EC2 Deployment Environment
-      - name: Prepare EC2 Deployment Environment
+      # 15. Install Docker on EC2
+      - name: Prepare EC2 Environment
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
@@ -230,8 +231,8 @@ jobs:
              sudo systemctl enable --now docker &&
              mkdir -p ~/student-management'
 
-      # 15. Copy Project to EC2
-      - name: Copy Project to EC2
+      # 16. Copy Project to EC2
+      - name: Copy Application to EC2
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
@@ -245,14 +246,16 @@ jobs:
             -e "ssh -i ~/.ssh/id_rsa" \
             ./ "$EC2_USER@$EC2_HOST:~/student-management/"
 
-      # 16. Deploy Application
-      - name: Deploy Application to EC2
+      # 17. Deploy Application
+      - name: Deploy Three Tier Application
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
           DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
         run: |
           set -e
+
+          test -n "$DB_PASSWORD"
 
           printf 'DB_PASSWORD=%s\n' "$DB_PASSWORD" |
           ssh -i ~/.ssh/id_rsa "$EC2_USER@$EC2_HOST" '
@@ -267,7 +270,7 @@ jobs:
             sudo docker compose ps
           '
 
-      # 17. Deployment Verification
+      # 18. Verify Deployment
       - name: Verify Deployment
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
@@ -276,12 +279,18 @@ jobs:
           set -e
 
           ssh -i ~/.ssh/id_rsa "$EC2_USER@$EC2_HOST" '
+            set -e
+
             cd ~/student-management
 
             sudo docker compose ps
 
-            sudo docker compose logs --tail=30 frontend
             sudo docker compose logs --tail=30 backend
+            sudo docker compose logs --tail=30 frontend
+
+            curl --fail http://localhost/
           '
 
-          echo "Three Tier Application Deployment Completed!"
+          echo "================================"
+          echo "DEPLOYMENT SUCCESSFUL"
+          echo "================================"

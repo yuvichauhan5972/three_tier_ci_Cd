@@ -1,0 +1,14 @@
+[Unit]
+Description=Student Management Spring Boot API
+After=network.target mysql.service
+
+[Service]
+User=ubuntu
+WorkingDirectory=/opt/student-app
+EnvironmentFile=/etc/student-app/app.env
+ExecStart=/usr/bin/java -jar /opt/student-app/app.jar
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

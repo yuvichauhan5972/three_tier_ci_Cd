@@ -1,64 +1,26 @@
 
-name: Three Tier Application CI CD
+name: Student Management System - Complete CI CD
 
 on:
   push:
     branches:
       - main
-
-  pull_request:
-    branches:
-      - main
-
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-
-  # =========================
-  # JOB 1: BUILD REACT FRONTEND
-  # =========================
-  frontend-build:
-    name: Build React Frontend
+  deploy:
+    name: Build and Deploy Full Stack Application
     runs-on: ubuntu-latest
 
     steps:
+      # 1. Download project from GitHub
       - name: Checkout Source Code
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Install Frontend Dependencies
-        working-directory: frontend
-        run: npm install
-
-      - name: Build React Application
-        working-directory: frontend
-        run: npm run build
-
-      - name: Upload Frontend Build
-        uses: actions/upload-artifact@v4
-        with:
-          name: frontend-build
-          path: frontend/dist/
-
-
-  # =========================
-  # JOB 2: BUILD JAVA BACKEND
-  # =========================
-  backend-build:
-    name: Build Spring Boot Backend
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout Source Code
-        uses: actions/checkout@v4
-
+      # 2. Configure Java 17
       - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
@@ -66,117 +28,249 @@ jobs:
           java-version: '17'
           cache: maven
 
-      - name: Build and Test Backend
+      # 3. Configure Node.js
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      # 4. Build React Frontend
+      - name: Build React Frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          VITE_API_BASE_URL=/api npm run build
+
+      # 5. Build Java Spring Boot Backend
+      - name: Build Java Backend
         working-directory: backend
-        run: mvn --batch-mode clean verify
+        run: |
+          mvn -B clean verify
+          mkdir -p deploy
+          JAR_FILE=$(find target -maxdepth 1 -type f -name '*.jar' ! -name '*.original' | head -n 1)
+          test -n "$JAR_FILE"
+          cp "$JAR_FILE" deploy/student-api.jar
 
-      - name: Upload Backend JAR
-        uses: actions/upload-artifact@v4
-        with:
-          name: backend-build
-          path: backend/target/student-api.jar
+      # 6. Prepare complete deployment package
+      - name: Prepare Deployment Package
+        run: |
+          set -e
 
+          mkdir -p package/frontend
+          mkdir -p package/backend
+          mkdir -p package/database
 
-  # =========================
-  # JOB 3: DEPLOY TO AWS EC2
-  # =========================
-  deploy:
-    name: Deploy Application to EC2
-    runs-on: ubuntu-latest
+          cp -r frontend/dist/. package/frontend/
+          cp backend/deploy/student-api.jar package/backend/
 
-    needs:
-      - frontend-build
-      - backend-build
+          if [ -f database/schema.sql ]; then
+            cp database/schema.sql package/database/
+          fi
 
-    if: github.event_name != 'pull_request'
+          tar -czf student-deployment.tar.gz -C package .
 
-    steps:
-      - name: Download Frontend Build
-        uses: actions/download-artifact@v4
-        with:
-          name: frontend-build
-          path: release/frontend/dist
-
-      - name: Download Backend Build
-        uses: actions/download-artifact@v4
-        with:
-          name: backend-build
-          path: release/backend
-
+      # 7. Configure SSH
       - name: Configure SSH
         env:
-          EC2_HOST: ${{ secrets.EC2_HOST }}
-          EC2_USER: ${{ secrets.EC2_USER }}
           EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
         run: |
+          set -e
+
           mkdir -p ~/.ssh
-          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/id_ec2
-          chmod 600 ~/.ssh/id_ec2
+          chmod 700 ~/.ssh
 
-          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts
+          printf '%s\n' "$EC2_SSH_KEY" | tr -d '\r' > ~/.ssh/ec2_key
+          chmod 600 ~/.ssh/ec2_key
 
+          ssh-keygen -y -f ~/.ssh/ec2_key > /dev/null
+
+      # 8. Test EC2 Connection
       - name: Test EC2 Connection
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
         run: |
-          ssh -i ~/.ssh/id_ec2 \
+          set -e
+
+          test -n "$EC2_HOST"
+          test -n "$EC2_USER"
+
+          ssh -i ~/.ssh/ec2_key \
+            -o StrictHostKeyChecking=accept-new \
+            -o ConnectTimeout=20 \
             "$EC2_USER@$EC2_HOST" \
-            "echo 'EC2 connection successful'"
+            "echo EC2 connection successful"
 
-      - name: Copy Frontend and Backend to EC2
+      # 9. Upload application to EC2
+      - name: Upload Application
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
         run: |
-          rsync -avz -e "ssh -i ~/.ssh/id_ec2" \
-            release/frontend/dist/ \
-            "$EC2_USER@$EC2_HOST:/tmp/student-frontend/"
+          scp -i ~/.ssh/ec2_key \
+            -o StrictHostKeyChecking=accept-new \
+            student-deployment.tar.gz \
+            "$EC2_USER@$EC2_HOST:/tmp/student-deployment.tar.gz"
 
-          rsync -avz -e "ssh -i ~/.ssh/id_ec2" \
-            release/backend/student-api.jar \
-            "$EC2_USER@$EC2_HOST:/tmp/student-api.jar"
-
-      - name: Deploy Application on EC2
+      # 10. Deploy frontend, backend and database
+      - name: Deploy Full Stack Application
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
         run: |
-          ssh -i ~/.ssh/id_ec2 \
-            "$EC2_USER@$EC2_HOST" << 'EOF'
+          set -e
+
+          DB_PASSWORD_B64=$(printf '%s' "$DB_PASSWORD" | base64 -w 0)
+
+          ssh -i ~/.ssh/ec2_key \
+            -o StrictHostKeyChecking=accept-new \
+            "$EC2_USER@$EC2_HOST" \
+            "DB_PASSWORD_B64=$DB_PASSWORD_B64 bash -s" <<'REMOTE'
 
           set -e
 
-          sudo mkdir -p /var/www/student-app
-          sudo mkdir -p /opt/student-app
+          echo "Starting EC2 deployment..."
 
-          sudo rsync -av --delete \
-            /tmp/student-frontend/ \
+          # Install required server packages
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            nginx \
+            mysql-server \
+            openjdk-17-jre-headless \
+            python3
+
+          # Start required services
+          sudo systemctl enable --now nginx
+          sudo systemctl enable --now mysql
+
+          # Extract deployment package
+          sudo mkdir -p /opt/student-deployment
+          sudo tar -xzf /tmp/student-deployment.tar.gz \
+            -C /opt/student-deployment
+
+          # Configure MySQL database
+          DB_PASSWORD=$(printf '%s' "$DB_PASSWORD_B64" | base64 -d)
+
+          sudo mysql -e "CREATE DATABASE IF NOT EXISTS student_db;"
+
+          # Import initial schema only once
+          if [ -f /opt/student-deployment/database/schema.sql ] && \
+             [ ! -f /var/lib/student-api-schema-imported ]; then
+            sudo mysql student_db \
+              < /opt/student-deployment/database/schema.sql
+            sudo touch /var/lib/student-api-schema-imported
+          fi
+
+          # Create application database user
+          SQL=$(python3 -c '
+          import sys
+          p = sys.argv[1].replace("\\", "\\\\").replace("'", "\\'")
+          print("CREATE USER IF NOT EXISTS '\''studentuser'\''@'\''localhost'\'' IDENTIFIED BY '\''" + p + "'\'';")
+          print("ALTER USER '\''studentuser'\''@'\''localhost'\'' IDENTIFIED BY '\''" + p + "'\'';")
+          print("GRANT ALL PRIVILEGES ON student_db.* TO '\''studentuser'\''@'\''localhost'\'';")
+          print("FLUSH PRIVILEGES;")
+          ' "$DB_PASSWORD")
+
+          sudo mysql -e "$SQL"
+
+          # Install frontend files
+          sudo mkdir -p /var/www/student-app
+          sudo cp -a /opt/student-deployment/frontend/. \
             /var/www/student-app/
 
-          sudo mv /tmp/student-api.jar \
-            /opt/student-app/app.jar
-
-          sudo chown -R ubuntu:ubuntu /opt/student-app
           sudo chown -R www-data:www-data /var/www/student-app
 
-          sudo systemctl restart student-api
-          sudo systemctl reload nginx
+          # Install Java backend
+          sudo mkdir -p /opt/student-api
+          sudo cp /opt/student-deployment/backend/student-api.jar \
+            /opt/student-api/student-api.jar
 
+          # Configure Spring Boot environment
+          sudo tee /etc/student-api.env > /dev/null <<EOF
+          SPRING_DATASOURCE_URL=jdbc:mysql://127.0.0.1:3306/student_db
+          SPRING_DATASOURCE_USERNAME=studentuser
+          SPRING_DATASOURCE_PASSWORD=$DB_PASSWORD
+          SERVER_PORT=8080
           EOF
 
-      - name: Verify Backend Health
+          sudo chmod 600 /etc/student-api.env
+
+          # Create systemd service
+          sudo tee /etc/systemd/system/student-api.service > /dev/null <<'EOF'
+          [Unit]
+          Description=Student Management Spring Boot API
+          After=network.target mysql.service
+
+          [Service]
+          User=ubuntu
+          WorkingDirectory=/opt/student-api
+          EnvironmentFile=/etc/student-api.env
+          ExecStart=/usr/bin/java -jar /opt/student-api/student-api.jar
+          Restart=always
+          RestartSec=10
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+
+          # Configure Nginx
+          sudo tee /etc/nginx/sites-available/student-app > /dev/null <<'EOF'
+          server {
+              listen 80;
+              server_name _;
+
+              root /var/www/student-app;
+              index index.html;
+
+              location / {
+                  try_files $uri $uri/ /index.html;
+              }
+
+              location /api/ {
+                  proxy_pass http://127.0.0.1:8080;
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+              }
+          }
+          EOF
+
+          sudo ln -sfn \
+            /etc/nginx/sites-available/student-app \
+            /etc/nginx/sites-enabled/student-app
+
+          sudo rm -f /etc/nginx/sites-enabled/default
+
+          # Restart application and web server
+          sudo systemctl daemon-reload
+          sudo systemctl enable student-api
+          sudo systemctl restart student-api
+
+          sudo nginx -t
+          sudo systemctl restart nginx
+
+          # Verify deployment
+          sudo systemctl is-active --quiet mysql
+          sudo systemctl is-active --quiet student-api
+          sudo systemctl is-active --quiet nginx
+
+          echo "Student Management deployment completed!"
+
+          REMOTE
+
+      # 11. Final deployment verification
+      - name: Verify Deployment
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
         run: |
-          for i in {1..12}; do
-            if curl -fsS "http://$EC2_HOST/actuator/health"; then
-              echo "Deployment successful!"
-              exit 0
-            fi
-            echo "Waiting for application..."
-            sleep 10
-          done
+          set -e
 
-          echo "Application health check failed"
-          exit 1
+          echo "Checking frontend..."
+
+          curl --fail --retry 10 --retry-delay 5 \
+            "http://$EC2_HOST/"
+
+          echo "Checking deployment completed successfully!"

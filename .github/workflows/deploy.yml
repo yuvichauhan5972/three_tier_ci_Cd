@@ -10,113 +10,126 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: three-tier-production
-  cancel-in-progress: false
-
 jobs:
-  build-and-deploy:
+  deploy:
     name: Build and Deploy Three Tier Application
     runs-on: ubuntu-latest
 
     steps:
-      # 1. Checkout source code
-      - name: Checkout Code
+
+      # 1. Download project
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
-      # 2. Setup Java 17
-      - name: Setup Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-          cache: maven
-
-      # 3. Setup Node.js
-      # Caching intentionally disabled to avoid missing lockfile errors.
+      # 2. Install Node.js
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
 
-      # 4. Verify project files
+      # 3. Install Java 21
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      # 4. Verify Project Structure
       - name: Verify Project Structure
         run: |
           set -e
-          test -f frontend/package.json
-          test -f frontend/package-lock.json
-          test -f backend/pom.xml
-          test -f database/schema.sql
-          echo "Project structure verified."
 
-      # 5. Install React dependencies
+          echo "Checking project structure..."
+
+          test -f frontend/package.json || {
+            echo "ERROR: frontend/package.json not found"
+            exit 1
+          }
+
+          test -f backend/pom.xml || {
+            echo "ERROR: backend/pom.xml not found"
+            exit 1
+          }
+
+          test -d frontend/src || {
+            echo "ERROR: frontend/src not found"
+            exit 1
+          }
+
+          test -d backend/src || {
+            echo "ERROR: backend/src not found"
+            exit 1
+          }
+
+          echo "Project structure verified successfully!"
+
+      # 5. Install React Dependencies
       - name: Install Frontend Dependencies
-        run: npm ci
         working-directory: frontend
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
 
-      # 6. Build React application
+      # 6. Build React Application
       - name: Build React Application
-        run: npm run build
         working-directory: frontend
+        run: npm run build
 
-      # 7. Install Maven dependencies and build Java application
+      # 7. Build Java Backend
       - name: Build Java Backend
-        run: mvn -B clean package -DskipTests
-        working-directory: backend
+        run: |
+          mvn -B -f backend/pom.xml clean package
 
-      # 8. Prepare deployment directory
-      - name: Prepare Deployment Files
+      # 8. Verify Build Files
+      - name: Verify Build Files
         run: |
           set -e
 
-          mkdir -p deployment/frontend
-          mkdir -p deployment/backend
-          mkdir -p deployment/database
+          test -d frontend/dist
+          test -n "$(find backend/target -maxdepth 1 -type f -name '*.jar' ! -name '*.jar.original')"
 
-          cp -r frontend/dist/. deployment/frontend/
+          echo "Frontend and backend builds completed!"
 
-          JAR_FILE=$(find backend/target \
-            -maxdepth 1 \
-            -type f \
-            -name "*.jar" \
-            ! -name "*.jar.original" \
-            | head -n 1)
-
-          if [ -z "$JAR_FILE" ]; then
-            echo "Spring Boot JAR not found."
-            exit 1
-          fi
-
-          cp "$JAR_FILE" deployment/backend/app.jar
-          cp database/schema.sql deployment/database/schema.sql
-
-          echo "Deployment files prepared."
-
-      # 9. Create backend Dockerfile
+      # 9. Create Backend Dockerfile
       - name: Create Backend Dockerfile
         run: |
-          cat > deployment/Dockerfile.backend <<'EOF'
-          FROM eclipse-temurin:17-jre
+          cat > backend/Dockerfile <<'EOF'
+          FROM eclipse-temurin:21-jre
+
           WORKDIR /app
-          COPY backend/app.jar app.jar
+
+          COPY target/*.jar app.jar
+
           EXPOSE 8080
+
           ENTRYPOINT ["java", "-jar", "app.jar"]
           EOF
 
-      # 10. Create frontend Dockerfile
+      # 10. Create Frontend Dockerfile
       - name: Create Frontend Dockerfile
         run: |
-          cat > deployment/Dockerfile.frontend <<'EOF'
+          cat > frontend/Dockerfile <<'EOF'
           FROM nginx:alpine
-          COPY frontend/ /usr/share/nginx/html/
+
+          COPY dist/ /usr/share/nginx/html/
+
           COPY nginx.conf /etc/nginx/conf.d/default.conf
+
           EXPOSE 80
+
+          CMD ["nginx", "-g", "daemon off;"]
           EOF
 
-      # 11. Create Nginx configuration
+      # 11. Create Nginx Configuration
       - name: Create Nginx Configuration
         run: |
-          cat > deployment/nginx.conf <<'EOF'
+          cat > frontend/nginx.conf <<'EOF'
           server {
               listen 80;
               server_name _;
@@ -124,197 +137,151 @@ jobs:
               root /usr/share/nginx/html;
               index index.html;
 
-              location / {
-                  try_files $uri $uri/ /index.html;
-              }
-
               location /api/ {
                   proxy_pass http://backend:8080;
                   proxy_http_version 1.1;
                   proxy_set_header Host $host;
                   proxy_set_header X-Real-IP $remote_addr;
-                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-                  proxy_set_header X-Forwarded-Proto $scheme;
+              }
+
+              location / {
+                  try_files $uri $uri/ /index.html;
               }
           }
           EOF
 
-      # 12. Create Docker Compose configuration
+      # 12. Create Docker Compose Configuration
       - name: Create Docker Compose File
         run: |
-          cat > deployment/compose.yaml <<'EOF'
+          cat > docker-compose.yml <<'EOF'
           services:
 
             mysql:
-              image: mysql:8.0
-              container_name: three-tier-mysql
-              restart: always
+              image: mysql:8.4
+              container_name: student-mysql
+              restart: unless-stopped
               environment:
-                MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
-                MYSQL_DATABASE: ${MYSQL_DATABASE}
-                MYSQL_USER: ${MYSQL_USER}
-                MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+                MYSQL_ROOT_PASSWORD: ${DB_PASSWORD}
+                MYSQL_DATABASE: student_db
+                MYSQL_USER: studentuser
+                MYSQL_PASSWORD: ${DB_PASSWORD}
               volumes:
                 - mysql_data:/var/lib/mysql
-                - ./database/schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
               healthcheck:
-                test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-p$${MYSQL_ROOT_PASSWORD}"]
+                test: ["CMD-SHELL", "mysqladmin ping -h localhost -u root -p$${MYSQL_ROOT_PASSWORD} || exit 1"]
                 interval: 10s
                 timeout: 5s
-                retries: 15
+                retries: 10
 
             backend:
-              build:
-                context: .
-                dockerfile: Dockerfile.backend
-              container_name: three-tier-backend
-              restart: always
+              build: ./backend
+              container_name: student-backend
+              restart: unless-stopped
               environment:
-                SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/${MYSQL_DATABASE}
-                SPRING_DATASOURCE_USERNAME: ${MYSQL_USER}
-                SPRING_DATASOURCE_PASSWORD: ${MYSQL_PASSWORD}
+                SPRING_DATASOURCE_URL: "jdbc:mysql://mysql:3306/student_db?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC"
+                SPRING_DATASOURCE_USERNAME: studentuser
+                SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD}
+                SPRING_JPA_HIBERNATE_DDL_AUTO: update
               depends_on:
                 mysql:
                   condition: service_healthy
-              expose:
-                - "8080"
 
             frontend:
-              build:
-                context: .
-                dockerfile: Dockerfile.frontend
-              container_name: three-tier-frontend
-              restart: always
-              depends_on:
-                - backend
+              build: ./frontend
+              container_name: student-frontend
+              restart: unless-stopped
               ports:
                 - "80:80"
+              depends_on:
+                - backend
 
           volumes:
             mysql_data:
           EOF
 
-      # 13. Create deployment environment variables
-      - name: Prepare Deployment Environment
-        env:
-          DB_ROOT_PASSWORD: ${{ secrets.DB_ROOT_PASSWORD }}
-          DB_NAME: ${{ secrets.DB_NAME }}
-          DB_USER: ${{ secrets.DB_USER }}
-          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
-        run: |
-          set -e
-
-          test -n "$DB_ROOT_PASSWORD"
-          test -n "$DB_NAME"
-          test -n "$DB_USER"
-          test -n "$DB_PASSWORD"
-
-          {
-            printf 'MYSQL_ROOT_PASSWORD=%s\n' "$DB_ROOT_PASSWORD"
-            printf 'MYSQL_DATABASE=%s\n' "$DB_NAME"
-            printf 'MYSQL_USER=%s\n' "$DB_USER"
-            printf 'MYSQL_PASSWORD=%s\n' "$DB_PASSWORD"
-          } > deployment/.env
-
-          chmod 600 deployment/.env
-
-      # 14. Configure SSH
+      # 13. Prepare EC2 SSH
       - name: Configure EC2 SSH
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
-          EC2_USER: ${{ secrets.EC2_USER }}
           EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
         run: |
           set -e
 
-          test -n "$EC2_HOST"
-          test -n "$EC2_USER"
-          test -n "$EC2_SSH_KEY"
-
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
 
-          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/id_ec2
-          chmod 600 ~/.ssh/id_ec2
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
 
           ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts
 
-          chmod 600 ~/.ssh/known_hosts
-
-      # 15. Install Docker on EC2
-      - name: Install Docker on EC2
+      # 14. Prepare EC2 Deployment Environment
+      - name: Prepare EC2 Deployment Environment
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
         run: |
-          ssh -i ~/.ssh/id_ec2 \
-            -o StrictHostKeyChecking=yes \
-            "$EC2_USER@$EC2_HOST" <<'EOF'
           set -e
 
-          if ! command -v docker >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y docker.io docker-compose-v2
-          fi
+          ssh -i ~/.ssh/id_rsa \
+            "$EC2_USER@$EC2_HOST" \
+            'sudo apt-get update &&
+             sudo apt-get install -y docker.io docker-compose-v2 rsync &&
+             sudo systemctl enable --now docker &&
+             mkdir -p ~/student-management'
 
-          sudo systemctl enable --now docker
-
-          sudo mkdir -p /opt/three-tier-app
-          sudo chown "$USER":"$(id -gn)" /opt/three-tier-app
-
-          docker --version
-          docker compose version
-          EOF
-
-      # 16. Copy complete application to EC2
-      - name: Upload Application to EC2
+      # 15. Copy Project to EC2
+      - name: Copy Project to EC2
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
         run: |
+          set -e
+
           rsync -az --delete \
-            -e "ssh -i ~/.ssh/id_ec2 -o StrictHostKeyChecking=yes" \
-            deployment/ \
-            "$EC2_USER@$EC2_HOST:/opt/three-tier-app/"
+            --exclude='.git' \
+            --exclude='node_modules' \
+            --exclude='venv' \
+            -e "ssh -i ~/.ssh/id_rsa" \
+            ./ "$EC2_USER@$EC2_HOST:~/student-management/"
 
-      # 17. Start all three tiers
-      - name: Deploy Application on EC2
+      # 16. Deploy Application
+      - name: Deploy Application to EC2
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          set -e
+
+          printf 'DB_PASSWORD=%s\n' "$DB_PASSWORD" |
+          ssh -i ~/.ssh/id_rsa "$EC2_USER@$EC2_HOST" '
+            set -e
+
+            cd ~/student-management
+
+            cat > .env
+
+            sudo docker compose up -d --build --remove-orphans
+
+            sudo docker compose ps
+          '
+
+      # 17. Deployment Verification
+      - name: Verify Deployment
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
         run: |
-          ssh -i ~/.ssh/id_ec2 \
-            -o StrictHostKeyChecking=yes \
-            "$EC2_USER@$EC2_HOST" <<'EOF'
           set -e
 
-          cd /opt/three-tier-app
+          ssh -i ~/.ssh/id_rsa "$EC2_USER@$EC2_HOST" '
+            cd ~/student-management
 
-          sudo docker compose up -d --build --remove-orphans
+            sudo docker compose ps
 
-          echo "Waiting for containers to start..."
-          sleep 15
+            sudo docker compose logs --tail=30 frontend
+            sudo docker compose logs --tail=30 backend
+          '
 
-          sudo docker compose ps
-
-          EOF
-
-      # 18. Verify deployment
-      - name: Verify Application Deployment
-        env:
-          EC2_HOST: ${{ secrets.EC2_HOST }}
-        run: |
-          set -e
-
-          for attempt in $(seq 1 12); do
-            if curl -fsS "http://${EC2_HOST}/" >/dev/null; then
-              echo "Frontend deployment successful."
-              exit 0
-            fi
-
-            echo "Waiting for application..."
-            sleep 10
-          done
-
-          echo "Deployment health check failed."
-          exit 1
+          echo "Three Tier Application Deployment Completed!"

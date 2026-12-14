@@ -1,0 +1,153 @@
+name: Three Tier Student App CI CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: student-production
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and test frontend and backend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm install
+
+      - name: Build React frontend
+        working-directory: frontend
+        run: npm run build
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Test and package Spring Boot backend
+        working-directory: backend
+        run: mvn --batch-mode clean verify
+
+      - name: Verify build outputs
+        run: |
+          test -s frontend/dist/index.html
+          test -s backend/target/student-api.jar
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: student-release
+          path: |
+            frontend/dist/
+            backend/target/student-api.jar
+          retention-days: 2
+
+  deploy:
+    name: Deploy to Ubuntu EC2
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: student-release
+          path: release
+
+      - name: Configure SSH
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$EC2_HOST"
+          test -n "$EC2_USER"
+          test -n "$EC2_SSH_KEY"
+          mkdir -p ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/id_ec2
+          chmod 600 ~/.ssh/id_ec2
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts
+
+      - name: Prepare remote staging directory
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          ssh -i ~/.ssh/id_ec2 "$EC2_USER@$EC2_HOST"             "mkdir -p /tmp/student-release/frontend"
+
+      - name: Upload frontend
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          rsync -az --delete             -e "ssh -i ~/.ssh/id_ec2"             release/frontend/dist/             "$EC2_USER@$EC2_HOST:/tmp/student-release/frontend/dist/"
+
+      - name: Upload backend JAR
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          scp -i ~/.ssh/id_ec2             release/backend/target/student-api.jar             "$EC2_USER@$EC2_HOST:/tmp/student-api.jar"
+
+      - name: Install release and restart service
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          ssh -i ~/.ssh/id_ec2 "$EC2_USER@$EC2_HOST" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+
+          test -f /etc/student-app/app.env
+          test -f /etc/systemd/system/student-api.service
+
+          sudo rsync -a --delete             /tmp/student-release/frontend/dist/             /var/www/student-app/
+
+          sudo install -o ubuntu -g ubuntu -m 0644             /tmp/student-api.jar /opt/student-app/app.jar
+
+          sudo systemctl restart student-api
+          sudo nginx -t
+          sudo systemctl reload nginx
+
+          echo "Release files installed and services restarted."
+          REMOTE
+
+      - name: Verify backend and frontend
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          ssh -i ~/.ssh/id_ec2 "$EC2_USER@$EC2_HOST" 'bash -s' <<'REMOTE'
+          set -e
+          for attempt in $(seq 1 20); do
+            if curl --fail --silent http://127.0.0.1:8080/actuator/health; then
+              echo
+              break
+            fi
+            if [ "$attempt" -eq 20 ]; then
+              sudo journalctl -u student-api -n 100 --no-pager
+              exit 1
+            fi
+            sleep 5
+          done
+          curl --fail --silent http://127.0.0.1/ >/dev/null
+          echo "Frontend and backend health checks passed."
+          REMOTE

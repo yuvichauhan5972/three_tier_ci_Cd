@@ -1,5 +1,5 @@
 
-name: Three Tier Application CI CD
+name: Three Tier Application CI-CD
 
 on:
   push:
@@ -7,109 +7,126 @@ on:
       - main
   workflow_dispatch:
 
-permissions:
-  contents: read
-
 jobs:
-  deploy:
-    name: Build and Deploy to EC2
+  build-and-deploy:
+
     runs-on: ubuntu-latest
 
     steps:
+
+      # 1. Checkout GitHub Repository
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      # 2. Setup Node.js
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      # 3. Build Frontend
+      - name: Build Frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      # 4. Setup Java
       - name: Setup Java 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
           cache: maven
+          cache-dependency-path: backend/pom.xml
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      # 5. Build Backend
+      - name: Build Backend
+        working-directory: backend
+        run: mvn -B clean verify
+
+      # 6. Login to Docker Hub
+      - name: Docker Hub Login
+        uses: docker/login-action@v3
         with:
-          node-version: '22'
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Validate Docker Compose File
-        run: |
-          if [ ! -f docker-compose.yml ] && [ ! -f compose.yaml ] && [ ! -f compose.yml ]; then
-            echo "ERROR: Docker Compose file not found in repository root."
-            exit 1
-          fi
-          echo "Docker Compose file found."
+      # 7. Setup Docker Buildx
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
+      # 8. Build and Push Frontend Image
+      - name: Build Frontend Docker Image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          push: true
+          tags: ${{ secrets.DOCKERHUB_USERNAME }}/three-tier-frontend:${{ github.sha }}
+
+      # 9. Build and Push Backend Image
+      - name: Build Backend Docker Image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          push: true
+          tags: ${{ secrets.DOCKERHUB_USERNAME }}/three-tier-backend:${{ github.sha }}
+
+      # 10. Configure EC2 SSH
       - name: Configure EC2 SSH
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
           EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
         run: |
           mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/id_rsa
-          chmod 600 ~/.ssh/id_rsa
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
           ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts
 
-      - name: Prepare EC2 Environment
+      # 11. Copy Docker Compose File
+      - name: Copy Compose File to EC2
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
         run: |
-          ssh -i ~/.ssh/id_rsa ubuntu@"$EC2_HOST" <<'EOF'
-            set -e
-            sudo apt-get update
-            if ! command -v docker >/dev/null 2>&1; then
-              sudo apt-get install -y docker.io docker-compose-v2
-            fi
-            sudo systemctl enable --now docker
-            sudo docker --version
-            sudo docker compose version
-            mkdir -p /home/ubuntu/three-tier-app
-          EOF
+          ssh "$EC2_USER@$EC2_HOST" \
+            "mkdir -p ~/three-tier-app"
 
-      - name: Copy Application to EC2
+          scp docker-compose.yml \
+            "$EC2_USER@$EC2_HOST:~/three-tier-app/"
+
+      # 12. Deploy Application on EC2
+      - name: Deploy to EC2
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          IMAGE_TAG: ${{ github.sha }}
+          MYSQL_ROOT_PASSWORD: ${{ secrets.MYSQL_ROOT_PASSWORD }}
         run: |
-          rsync -az --delete \
-            --exclude='.git/' \
-            --exclude='node_modules/' \
-            --exclude='target/' \
-            --exclude='venv/' \
-            --exclude='.env' \
-            --exclude='.github/' \
-            -e "ssh -i ~/.ssh/id_rsa" \
-            ./ ubuntu@"$EC2_HOST":/home/ubuntu/three-tier-app/
+          printf '%s\n' \
+            "DOCKERHUB_USERNAME=$DOCKERHUB_USERNAME" \
+            "IMAGE_TAG=$IMAGE_TAG" \
+            "MYSQL_ROOT_PASSWORD=$MYSQL_ROOT_PASSWORD" \
+            > .deploy.env
 
-      - name: Deploy Three Tier Application
-        env:
-          EC2_HOST: ${{ secrets.EC2_HOST }}
-        run: |
-          ssh -i ~/.ssh/id_rsa ubuntu@"$EC2_HOST" <<'EOF'
-            set -e
+          scp .deploy.env \
+            "$EC2_USER@$EC2_HOST:~/three-tier-app/.env"
 
-            cd /home/ubuntu/three-tier-app
-
-            echo "Validating Docker Compose..."
+          ssh "$EC2_USER@$EC2_HOST" '
+            cd ~/three-tier-app
+            chmod 600 .env
             sudo docker compose config
+            sudo docker compose pull
+            sudo docker compose up -d --remove-orphans
+            sudo docker image prune -f
+          '
 
-            echo "Building and deploying all services..."
-            sudo docker compose up -d --build --remove-orphans
+          rm -f .deploy.env
 
-            echo "Checking deployment status..."
-            sudo docker compose ps
-
-            echo "Checking application logs..."
-            sudo docker compose logs --tail=50
-
-            echo "Deployment completed successfully!"
-          EOF
-
-      - name: Verify Deployment
-        env:
-          EC2_HOST: ${{ secrets.EC2_HOST }}
-        run: |
-          ssh -i ~/.ssh/id_rsa ubuntu@"$EC2_HOST" \
-            "sudo docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'"
-
-      - name: Deployment Complete
-        run: echo "Three Tier Application deployment workflow completed!"
+      # 13. Deployment Status
+      - name: Deployment Completed
+        run: echo "Three Tier Application deployed successfully!"

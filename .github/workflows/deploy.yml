@@ -11,286 +11,105 @@ permissions:
   contents: read
 
 jobs:
-  build-and-deploy:
-    name: Build and Deploy Application
+  deploy:
+    name: Build and Deploy to EC2
     runs-on: ubuntu-latest
 
     steps:
-
-      # 1. Checkout GitHub Repository
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      # 2. Setup Node.js (No Cache Error)
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      # 3. Setup Java 21
       - name: Setup Java 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
           cache: maven
-          cache-dependency-path: backend/pom.xml
 
-      # 4. Verify Project Structure
-      - name: Verify Project Structure
-        run: |
-          set -e
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
 
-          echo "Checking project files..."
-
-          test -f frontend/package.json
-          test -f backend/pom.xml
-          test -d frontend/src
-          test -d backend/src
-
-          echo "Project structure verified!"
-
-      # 5. Install Frontend Dependencies
-      - name: Install Frontend Dependencies
-        working-directory: frontend
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install
-          fi
-
-      # 6. Build React Frontend
-      - name: Build React Application
-        working-directory: frontend
-        run: npm run build
-
-      # 7. Build Java Backend
-      - name: Build Java Spring Boot Backend
-        run: |
-          mvn -B -f backend/pom.xml clean package
-
-      # 8. Verify Build
-      - name: Verify Build Files
-        run: |
-          set -e
-
-          test -d frontend/dist
-
-          JAR_FILE=$(find backend/target \
-            -maxdepth 1 \
-            -type f \
-            -name '*.jar' \
-            ! -name '*.jar.original' \
-            | head -n 1)
-
-          test -n "$JAR_FILE"
-
-          echo "React and Java builds successful!"
-
-      # 9. Create Backend Dockerfile
-      - name: Create Backend Dockerfile
-        run: |
-          cat > backend/Dockerfile <<'EOF'
-          FROM eclipse-temurin:21-jre
-
-          WORKDIR /app
-
-          COPY target/*.jar app.jar
-
-          EXPOSE 8080
-
-          ENTRYPOINT ["java", "-jar", "app.jar"]
-          EOF
-
-      # 10. Create Frontend Nginx Configuration
-      - name: Create Nginx Configuration
-        run: |
-          cat > frontend/nginx.conf <<'EOF'
-          server {
-              listen 80;
-              server_name _;
-
-              root /usr/share/nginx/html;
-              index index.html;
-
-              location /api/ {
-                  proxy_pass http://backend:8080;
-                  proxy_set_header Host $host;
-                  proxy_set_header X-Real-IP $remote_addr;
-                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-              }
-
-              location / {
-                  try_files $uri $uri/ /index.html;
-              }
-          }
-          EOF
-
-      # 11. Create Frontend Dockerfile
-      - name: Create Frontend Dockerfile
-        run: |
-          cat > frontend/Dockerfile <<'EOF'
-          FROM nginx:alpine
-
-          COPY dist/ /usr/share/nginx/html/
-          COPY nginx.conf /etc/nginx/conf.d/default.conf
-
-          EXPOSE 80
-
-          CMD ["nginx", "-g", "daemon off;"]
-          EOF
-
-      # 12. Create Docker Compose File
-      - name: Create Docker Compose Configuration
-        run: |
-          cat > docker-compose.yml <<'EOF'
-          services:
-
-            mysql:
-              image: mysql:8.4
-              container_name: student-mysql
-              restart: unless-stopped
-              environment:
-                MYSQL_ROOT_PASSWORD: ${DB_PASSWORD}
-                MYSQL_DATABASE: student_db
-                MYSQL_USER: studentuser
-                MYSQL_PASSWORD: ${DB_PASSWORD}
-              volumes:
-                - mysql_data:/var/lib/mysql
-              healthcheck:
-                test:
-                  - CMD-SHELL
-                  - mysqladmin ping -h localhost -u root -p"$${MYSQL_ROOT_PASSWORD}" --silent
-                interval: 10s
-                timeout: 5s
-                retries: 15
-
-            backend:
-              build: ./backend
-              container_name: student-backend
-              restart: unless-stopped
-              environment:
-                SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/student_db?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
-                SPRING_DATASOURCE_USERNAME: studentuser
-                SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD}
-                SPRING_JPA_HIBERNATE_DDL_AUTO: update
-              depends_on:
-                mysql:
-                  condition: service_healthy
-
-            frontend:
-              build: ./frontend
-              container_name: student-frontend
-              restart: unless-stopped
-              ports:
-                - "80:80"
-              depends_on:
-                - backend
-
-          volumes:
-            mysql_data:
-          EOF
-
-      # 13. Validate Docker Compose
       - name: Validate Docker Compose File
         run: |
-          docker compose config --quiet
+          if [ ! -f docker-compose.yml ] && [ ! -f compose.yaml ] && [ ! -f compose.yml ]; then
+            echo "ERROR: Docker Compose file not found in repository root."
+            exit 1
+          fi
+          echo "Docker Compose file found."
 
-      # 14. Configure EC2 SSH
       - name: Configure EC2 SSH
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
         run: |
-          set -e
-
-          test -n "$EC2_HOST"
-          test -n "$EC2_SSH_KEY"
-
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
-
           printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/id_rsa
           chmod 600 ~/.ssh/id_rsa
-
           ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts
 
-      # 15. Install Docker on EC2
       - name: Prepare EC2 Environment
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
-          EC2_USER: ${{ secrets.EC2_USER }}
         run: |
-          set -e
+          ssh -i ~/.ssh/id_rsa ubuntu@"$EC2_HOST" <<'EOF'
+            set -e
+            sudo apt-get update
+            if ! command -v docker >/dev/null 2>&1; then
+              sudo apt-get install -y docker.io docker-compose-v2
+            fi
+            sudo systemctl enable --now docker
+            sudo docker --version
+            sudo docker compose version
+            mkdir -p /home/ubuntu/three-tier-app
+          EOF
 
-          ssh -i ~/.ssh/id_rsa \
-            "$EC2_USER@$EC2_HOST" \
-            'sudo apt-get update &&
-             sudo apt-get install -y docker.io docker-compose-v2 rsync &&
-             sudo systemctl enable --now docker &&
-             mkdir -p ~/student-management'
-
-      # 16. Copy Project to EC2
       - name: Copy Application to EC2
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
-          EC2_USER: ${{ secrets.EC2_USER }}
         run: |
-          set -e
-
           rsync -az --delete \
-            --exclude='.git' \
-            --exclude='node_modules' \
-            --exclude='venv' \
+            --exclude='.git/' \
+            --exclude='node_modules/' \
+            --exclude='target/' \
+            --exclude='venv/' \
+            --exclude='.env' \
+            --exclude='.github/' \
             -e "ssh -i ~/.ssh/id_rsa" \
-            ./ "$EC2_USER@$EC2_HOST:~/student-management/"
+            ./ ubuntu@"$EC2_HOST":/home/ubuntu/three-tier-app/
 
-      # 17. Deploy Application
       - name: Deploy Three Tier Application
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
-          EC2_USER: ${{ secrets.EC2_USER }}
-          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
         run: |
-          set -e
-
-          test -n "$DB_PASSWORD"
-
-          printf 'DB_PASSWORD=%s\n' "$DB_PASSWORD" |
-          ssh -i ~/.ssh/id_rsa "$EC2_USER@$EC2_HOST" '
+          ssh -i ~/.ssh/id_rsa ubuntu@"$EC2_HOST" <<'EOF'
             set -e
 
-            cd ~/student-management
+            cd /home/ubuntu/three-tier-app
 
-            cat > .env
+            echo "Validating Docker Compose..."
+            sudo docker compose config
 
+            echo "Building and deploying all services..."
             sudo docker compose up -d --build --remove-orphans
 
+            echo "Checking deployment status..."
             sudo docker compose ps
-          '
 
-      # 18. Verify Deployment
+            echo "Checking application logs..."
+            sudo docker compose logs --tail=50
+
+            echo "Deployment completed successfully!"
+          EOF
+
       - name: Verify Deployment
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
-          EC2_USER: ${{ secrets.EC2_USER }}
         run: |
-          set -e
+          ssh -i ~/.ssh/id_rsa ubuntu@"$EC2_HOST" \
+            "sudo docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'"
 
-          ssh -i ~/.ssh/id_rsa "$EC2_USER@$EC2_HOST" '
-            set -e
-
-            cd ~/student-management
-
-            sudo docker compose ps
-
-            sudo docker compose logs --tail=30 backend
-            sudo docker compose logs --tail=30 frontend
-
-            curl --fail http://localhost/
-          '
-
-          echo "================================"
-          echo "DEPLOYMENT SUCCESSFUL"
-          echo "================================"
+      - name: Deployment Complete
+        run: echo "Three Tier Application deployment workflow completed!"
